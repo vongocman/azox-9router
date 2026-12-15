@@ -19,6 +19,16 @@ function readHeader(headers, name) {
 }
 
 export function createGatewayMonitoringContext(headers) {
+  try {
+    return buildMonitoringContext(headers);
+  } catch {
+    // Truy vết không bao giờ làm hỏng request: header lạ thì vẫn có context tối thiểu
+    return { correlationId: null, keyAlias: null, parentAttemptId: null, combo: null, attempt: 1,
+      trace: { startedAt: Date.now(), requestedModel: null, endpoint: null, attempts: [] } };
+  }
+}
+
+function buildMonitoringContext(headers) {
   return {
     correlationId: readHeader(headers, "x-correlation-id") || randomUUID(),
     keyAlias: readHeader(headers, "x-llm-key-alias"),
@@ -63,6 +73,7 @@ export function buildGatewayAttemptLog(
   endTime = Date.now()
 ) {
   const safeStatus = Number.isFinite(status) ? status : 500;
+  try {
   return {
     event: "llm_gateway.router_attempt",
     router: "ninerouter",
@@ -84,18 +95,26 @@ export function buildGatewayAttemptLog(
     outcome: success && safeStatus >= 200 && safeStatus < 400 ? "success" : "failure",
     latency_ms: Math.max(0, endTime - startTime),
   };
+  } catch {
+    // Truy vết không bao giờ làm hỏng request
+    return { event: "llm_gateway.router_attempt", router: "ninerouter", schema_version: 2, correlation_id: null,
+      attempt_id: null, dispatch_state: dispatchState === "skipped" ? "skipped" : "dispatched", status: safeStatus,
+      outcome: "failure", trace_error: true };
+  }
 }
 
 export function emitGatewayAttempt(event, monitoring = null) {
-  console.log(JSON.stringify(event));
-  const attempts = monitoring?.trace?.attempts;
-  if (Array.isArray(attempts) && attempts.length < 200) {
-    attempts.push({
-      attempt_id: event.attempt_id, dispatch_state: event.dispatch_state, combo: event.combo,
-      provider: event.provider, model: event.model, account: event.account, status: event.status,
-      upstream_request_id: event.upstream_request_id, reason: event.reason,
-    });
-  }
+  try {
+    console.log(JSON.stringify(event));
+    const attempts = monitoring?.trace?.attempts;
+    if (Array.isArray(attempts) && attempts.length < 200) {
+      attempts.push({
+        attempt_id: event.attempt_id, dispatch_state: event.dispatch_state, combo: event.combo,
+        provider: event.provider, model: event.model, account: event.account, status: event.status,
+        upstream_request_id: event.upstream_request_id, reason: event.reason,
+      });
+    }
+  } catch { /* truy vết không bao giờ làm hỏng request */ }
 }
 
 // ---------- Dòng tóm tắt cuối request (một dòng / request) ----------
