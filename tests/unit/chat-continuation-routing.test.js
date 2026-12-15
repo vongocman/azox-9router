@@ -51,7 +51,7 @@ vi.mock("@/sse/services/tokenRefresh.js", () => ({
 }));
 vi.mock("open-sse/services/projectId.js", () => ({ getProjectIdForConnection: vi.fn() }));
 vi.mock("@/sse/utils/gatewayMonitoring.js", () => ({
-  buildGatewayAttemptLog: vi.fn(), emitGatewayAttempt: vi.fn(),
+  buildGatewayAttemptLog: vi.fn(), emitGatewayAttempt: vi.fn(), finalizeGatewayRequest: vi.fn((_m, response) => response),
   createGatewayMonitoringContext: vi.fn(() => ({ correlationId: "corr-1" })),
 }));
 const { handleChat } = await import("@/sse/handlers/chat.js");
