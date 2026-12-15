@@ -321,10 +321,14 @@ export function finalizeGatewayRequest(monitoring, response, { signal = null } =
     let done = false;
     // Client bỏ đi: nếu stream đã có dấu hiệu kết thúc hợp lệ (và không có lỗi) thì coi là đã xong.
     const clientEnd = () => (observer.state.terminal && !observer.state.error ? TERMINATION[observer.state.terminal] : TERMINATION.cancelled);
+    // termination là hàm: phân loại + ghi tóm tắt chạy trong try, lỗi truy vết không bao giờ làm hỏng stream của client
+    // hay chặn việc truyền hủy xuống upstream.
     const finish = (termination) => {
       if (done) return;
       done = true;
-      emitSummary(monitoring, { httpStatus: response.status, stream: true, termination });
+      try {
+        emitSummary(monitoring, { httpStatus: response.status, stream: true, termination: termination() });
+      } catch { /* chỉ để quan sát */ }
     };
     const body = new ReadableStream({
       async pull(controller) {
@@ -332,7 +336,7 @@ export function finalizeGatewayRequest(monitoring, response, { signal = null } =
           const { value, done: end } = await getReader().read();
           if (end) {
             try { observer.feed(decoder.decode()); observer.flush(); } catch { /* chỉ để quan sát */ }
-            finish(signal?.aborted
+            finish(() => signal?.aborted
               ? clientEnd()
               : response.status >= 400
                 ? classifyNonStream(response.status, monitoring?.trace?.attempts || [], signal?.aborted === true)
@@ -346,12 +350,12 @@ export function finalizeGatewayRequest(monitoring, response, { signal = null } =
           controller.enqueue(value);
         } catch (error) {
           // Chỉ tín hiệu hủy của client mới là client bỏ đi; AbortError đơn thuần có thể là timeout phía upstream.
-          finish(signal?.aborted ? clientEnd() : TERMINATION.readError);
+          finish(() => (signal?.aborted ? clientEnd() : TERMINATION.readError));
           controller.error(error);
         }
       },
       cancel(reason) {
-        finish(clientEnd());
+        finish(clientEnd);
         return (reader ? reader.cancel(reason) : response.body.cancel(reason)).catch(() => {});
       },
     // highWaterMark 0: chỉ đọc stream gốc khi phía client đọc (không đọc trước 1 chunk, không khóa body sớm)

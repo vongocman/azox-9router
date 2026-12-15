@@ -239,8 +239,9 @@ describe("request trace: parent/child attempt ids, skipped attempts, one summary
     const res = await chatWith("openai/model-a");
     expect(res.status).toBe(503);
     expect(res.headers.get("retry-after")).not.toBeNull();
-    expect(events()[0].dispatch_state).toBe("dispatched");
-    expect(summaries()).toHaveLength(1);
+    // Không có B2: lần gọi vendor (dispatched) rồi lần bị bỏ qua vì account vừa bị khóa (skipped)
+    expect(events().map(e => [e.dispatch_state, e.reason])).toEqual([["dispatched", null], ["skipped", "all_accounts_unavailable"]]);
+    expect(summaries()).toEqual([expect.objectContaining({ http_status: 503, termination_reason: "upstream_http_error", error_status_from_upstream: 500 })]);
   });
 
   it("a request arriving while the account is already locked gets 503 + retry-after", async () => {
@@ -647,5 +648,50 @@ describe("v0.6.1 interplay (trace on the new base)", () => {
     expect(events()).toHaveLength(1);
     expect(summaries()).toHaveLength(1);
     expect(summaries()[0].http_status).toBe(502);
+  });
+});
+
+describe("trace-only (E10): tracing faults never change the response", () => {
+  const enc = new TextEncoder();
+  const PARTS = ['data: {"choices":[{"delta":{"content":"a"}}]}\n\n', 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n', "data: [DONE]\n\n"];
+  const req = (stream, headers = {}) => new Request("http://localhost/v1/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer dummy-key-secret", ...headers },
+    body: JSON.stringify({ model: "openai/model-a", stream, messages: [{ role: "user", content: "hi" }] }),
+  });
+  const breakLogger = () => output.mockImplementation(() => { throw new Error("logger down"); });
+
+  it("non-stream: a throwing logger leaves status and body unchanged", async () => {
+    breakLogger();
+    const res = await chat("openai/model-a");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ choices: [{ message: { content: "answer" } }] });
+  });
+
+  it("stream: a throwing logger leaves the bytes unchanged and the stream closes normally", async () => {
+    mocks.core.mockImplementation(async () => ({ success: true, response: new Response(new ReadableStream({ start(c) { for (const p of PARTS) c.enqueue(enc.encode(p)); c.close(); } }), { headers: { "Content-Type": "text/event-stream" } }) }));
+    breakLogger();
+    const res = await handleChat(req(true));
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(PARTS.join(""));
+  });
+
+  it("stream: a client cancel still reaches the upstream body when the logger throws", async () => {
+    let cancelled = null;
+    mocks.core.mockImplementation(async () => ({ success: true, response: new Response(new ReadableStream({
+      pull(c) { c.enqueue(enc.encode(PARTS[0])); }, cancel(reason) { cancelled = reason; },
+    }), { headers: { "Content-Type": "text/event-stream" } }) }));
+    breakLogger();
+    const res = await handleChat(req(true));
+    const reader = res.body.getReader();
+    await reader.read();
+    await reader.cancel("gone");
+    expect(cancelled).toBe("gone");
+  });
+
+  it("a request without x-correlation-id gets a generated id and is otherwise unchanged", async () => {
+    const res = await handleChat(req(false));
+    expect(res.status).toBe(200);
+    expect(summaries()).toEqual([expect.objectContaining({ correlation_id: expect.stringMatching(/^[0-9a-f-]{36}$/) })]);
   });
 });
