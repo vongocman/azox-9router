@@ -33,7 +33,7 @@ import { getProjectIdForConnection } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
-import { createGatewayMonitoringContext, buildGatewayAttemptLog, emitGatewayAttempt } from "../utils/gatewayMonitoring.js";
+import { createGatewayMonitoringContext, buildGatewayAttemptLog, emitGatewayAttempt, finalizeGatewayRequest, emitGatewayRequestError } from "../utils/gatewayMonitoring.js";
 
 /**
  * Handle chat completion request
@@ -41,6 +41,19 @@ import { createGatewayMonitoringContext, buildGatewayAttemptLog, emitGatewayAtte
  * Format detection and translation handled by translator
  */
 export async function handleChat(request, clientRawRequest = null) {
+  const monitoring = createGatewayMonitoringContext(request.headers);
+  try { if (monitoring?.trace) monitoring.trace.endpoint = new URL(request.url).pathname; } catch { /* bỏ qua */ }
+  let response;
+  try {
+    response = await handleChatInner(request, clientRawRequest, monitoring);
+  } catch (error) {
+    emitGatewayRequestError(monitoring, { aborted: request?.signal?.aborted === true });
+    throw error;
+  }
+  return finalizeGatewayRequest(monitoring, response, { signal: request?.signal });
+}
+
+async function handleChatInner(request, clientRawRequest, monitoring) {
   let body;
   try {
     body = await request.json();
@@ -58,13 +71,12 @@ export async function handleChat(request, clientRawRequest = null) {
       headers: Object.fromEntries(request.headers.entries())
     };
   }
-  const monitoring = createGatewayMonitoringContext(request.headers);
-
   // Claude Code marks a 1M-context request as `<model>[1m]`; the marker matches
   // no combo, alias or provider/model pair, so it must not reach resolution.
   // The capability travels in the anthropic-beta header, forwarded as-is.
   const { model: modelStr, contextMarker } = stripModelContextMarker(body.model);
   if (contextMarker) body.model = modelStr;
+  if (monitoring?.trace) monitoring.trace.requestedModel = typeof body.model === "string" ? body.model : null;
 
   const session = resolveSessionIdentity({ headers: clientRawRequest?.headers, body });
   const sessionId = session?.sessionId || null;
@@ -323,10 +335,18 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         const errorMsg = lastError || credentials.lastError || "Unavailable";
         const status = HTTP_STATUS.SERVICE_UNAVAILABLE;
         log.warn("CHAT", `[${provider}/${model}] ${errorMsg} (${credentials.retryAfterHuman})`);
+        emitGatewayAttempt(buildGatewayAttemptLog({
+          monitoring, provider, model, account: null, accountAttempt: accountAttempt + 1,
+          status, success: false, startTime: Date.now(), dispatchState: "skipped", reason: "all_accounts_unavailable",
+        }), monitoring);
         return unavailableResponse(status, `[${provider}/${model}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman, lastHeaders);
       }
       if (excludeConnectionIds.size === 0) {
         log.warn("AUTH", `No active credentials for provider: ${provider}`);
+        emitGatewayAttempt(buildGatewayAttemptLog({
+          monitoring, provider, model, account: null, accountAttempt: 1,
+          status: HTTP_STATUS.NOT_FOUND, success: false, startTime: Date.now(), dispatchState: "skipped", reason: "no_active_credentials",
+        }), monitoring);
         return errorResponse(HTTP_STATUS.NOT_FOUND, `No active credentials for provider: ${provider}`);
       }
       log.warn("CHAT", "No more accounts available", { provider });
@@ -371,8 +391,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       endAccountMutationAttempt(mutationAttempt);
     };
     let result;
+    let vendorHeaders = null;
     try {
       result = await handleChatCore({
+        onProviderResponse: (headers) => { vendorHeaders = headers; },
         signal: signal || request?.signal,
         body: { ...body, model: `${provider}/${model}` },
         modelInfo: { provider, model },
@@ -435,18 +457,25 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         status: aborted ? HTTP_STATUS.CLIENT_CLOSED_REQUEST : HTTP_STATUS.SERVER_ERROR,
         success: false,
         startTime: attemptStartedAt,
-      }));
+        upstreamHeaders: vendorHeaders,
+      }), monitoring);
       if (aborted) return errorResponse(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
       throw error;
     }
 
+    // Kết quả không qua vendor (bypass, lỗi dịch request): ghi "skipped" kèm lý do, không tính là lần gọi vendor.
+    const notDispatched = result?.notDispatched || (result?.bypass ? "bypass" : null);
     emitGatewayAttempt(buildGatewayAttemptLog({
         monitoring, provider, model,
         account: credentials.connectionName || credentials.connectionId,
         accountAttempt, status: result.status ?? result.response?.status ?? (result.success ? 200 : 500),
         success: result.success,
         startTime: attemptStartedAt,
-      }));
+        dispatchState: notDispatched ? "skipped" : "dispatched",
+        reason: notDispatched,
+        // Chỉ header từ response của vendor; header response của chính 9router không phải id của vendor.
+        upstreamHeaders: vendorHeaders,
+      }), monitoring);
 
     if (result.success) {
       if (result.bypass) releaseMutationAttempt();
