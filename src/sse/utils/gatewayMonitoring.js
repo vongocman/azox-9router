@@ -200,173 +200,28 @@ export function emitGatewayRequestError(monitoring, { aborted = false } = {}) {
   });
 }
 
-// ---------- Nhận diện kết thúc stream SSE theo từng dòng ----------
-// Chỉ xét dòng bắt đầu bằng "event:" / "data:" (neo đầu dòng), nên chữ trong nội dung model
-// (nằm trong chuỗi JSON đã escape) không giả được dấu hiệu kết thúc hay lỗi.
-// Lỗi: event error | response.failed, data {"error":…}, data {"type":"error"|"response.failed"}.
-// Kết thúc: data [DONE], event/type response.completed | response.done | message_stop,
-// finish_reason / stop_reason khác null. response.incomplete: kết thúc, ghi termination_reason "incomplete".
-// Lỗi đã thấy thì không bị [DONE] phía sau xóa.
-const LINE_HEAD_MAX = 2048;   // giữ đầu dòng (event/type nằm đầu dòng)
-const LINE_TAIL_MAX = 512;    // và cuối dòng (finish_reason nằm cuối chunk OpenAI)
-const ERROR_EVENTS = new Set(["error", "response.failed"]);
-const COMPLETED_EVENTS = new Set(["response.completed", "response.done", "message_stop"]);
-const INCOMPLETE_EVENTS = new Set(["response.incomplete"]);
-const DATA_TYPE = /^\{\s*"type"\s*:\s*"([^"]+)"/;
-const DATA_ERROR = /^\{\s*"error"\s*:(?!\s*null\b)/;   // {"error":null,…} không phải lỗi
-const FINISH = /"(?:finish_reason|stop_reason)"\s*:\s*"[A-Za-z_]+"/;
-const ERROR_MESSAGE = /"message"\s*:\s*"([^"]{0,200})/;
-
-export function createSseTerminalObserver() {
-  let head = "";
-  let tail = "";
-  let lineLength = 0;
-  const state = { error: null, terminal: null };   // terminal: "completed" | "incomplete"
-
-  const onError = (text) => {
-    if (state.error) return;
-    const m = ERROR_MESSAGE.exec(text);
-    state.error = (m && m[1]) || "error";
-  };
-  const onTerminal = (kind) => { if (!state.terminal) state.terminal = kind; };
-  const onEvent = (name) => {
-    if (ERROR_EVENTS.has(name)) state.pendingErrorEvent = true;
-    else if (COMPLETED_EVENTS.has(name)) onTerminal("completed");
-    else if (INCOMPLETE_EVENTS.has(name)) onTerminal("incomplete");
-  };
-  const onLine = (line) => {
-    if (line.startsWith("event:")) { onEvent(line.slice(6).trim()); return; }
-    if (!line.startsWith("data:")) return;
-    const data = line.slice(5).trimStart();
-    if (state.pendingErrorEvent) { state.pendingErrorEvent = false; onError(data); return; }
-    if (data === "[DONE]") { onTerminal("completed"); return; }
-    if (data[0] !== "{") return;
-    if (DATA_ERROR.test(data)) { onError(data); return; }
-    const type = DATA_TYPE.exec(data)?.[1];
-    if (type) {
-      if (ERROR_EVENTS.has(type)) { onError(data); return; }
-      if (COMPLETED_EVENTS.has(type)) { onTerminal("completed"); return; }
-      if (INCOMPLETE_EVENTS.has(type)) { onTerminal("incomplete"); return; }
-    }
-    if (!state.terminal && FINISH.test(data)) onTerminal("completed");
-  };
-  const endLine = () => {
-    const line = (lineLength > LINE_HEAD_MAX ? head + "\u0000" + tail : head).replace(/\r$/, "");
-    head = ""; tail = ""; lineLength = 0;
-    if (line) onLine(line);
-  };
-  return {
-    state,
-    feed(text) {
-      if (state.error) return;   // lỗi đã quyết định kết quả; không cần quét tiếp
-      let from = 0;
-      while (from <= text.length) {
-        const nl = text.indexOf("\n", from);
-        const seg = nl === -1 ? text.slice(from) : text.slice(from, nl);
-        if (head.length < LINE_HEAD_MAX) head += seg.slice(0, LINE_HEAD_MAX - head.length);
-        tail = (tail + seg).slice(-LINE_TAIL_MAX);
-        lineLength += seg.length;
-        if (nl === -1) break;
-        endLine();
-        if (state.error) return;
-        from = nl + 1;
-      }
-    },
-    flush() { if (lineLength) endLine(); },
-  };
-}
-
-const TERMINATION = {
-  completed: { outcome: "success", termination_reason: "completed", observed_direction: null, error_status_from_upstream: null },
-  incomplete: { outcome: "success", termination_reason: "incomplete", observed_direction: null, error_status_from_upstream: null },
-  truncated: { outcome: "failure", termination_reason: "upstream_truncated", observed_direction: "upstream", error_status_from_upstream: null },
-  readError: { outcome: "failure", termination_reason: "upstream_read_error", observed_direction: "upstream", error_status_from_upstream: null },
-  cancelled: { outcome: "cancelled", termination_reason: "client_disconnected", observed_direction: "downstream", error_status_from_upstream: null },
-};
-
-function classifyStreamEnd(observer) {
-  const { error, terminal } = observer.state;
-  // Có event lỗi trong stream (kể cả khi sau đó có [DONE]): request lỗi dù HTTP 200
-  if (error) return /closed before a terminal event/i.test(error) ? TERMINATION.truncated : TERMINATION.readError;
-  if (terminal) return TERMINATION[terminal];
-  // Đóng "êm" nhưng chưa thấy dấu hiệu kết thúc hợp lệ: stream bị cắt
-  return TERMINATION.truncated;
-}
-
-// Gắn dòng tóm tắt vào response trả cho client. Với SSE: ghi khi stream thực sự kết thúc.
-// signal: tín hiệu hủy của request client. Khi client bỏ đi, tín hiệu này có thể làm stream bên trong
-// kết thúc/lỗi TRƯỚC khi cancel() của wrapper chạy; khi đó vẫn phải ghi là client hủy, không phải lỗi upstream.
+// ---------- Tóm tắt theo thời điểm header (D9 = (a): KHÔNG quan sát stream) ----------
+// Body của response (stream và non-stream) đi qua đúng object gốc, không bọc, không đọc, không tee.
+// Với SSE trạng thái cuối stream không biết được ở đây: termination_reason = "headers_only".
+// Bản quan sát stream (bọc ReadableStream, nhận diện kết thúc/cắt/hủy) nằm ở nhánh release/trace-stream.
 const UNKNOWN_END = { outcome: "unknown", termination_reason: "unknown", observed_direction: null, error_status_from_upstream: null };
+const HEADERS_ONLY = { outcome: "unknown", termination_reason: "headers_only", observed_direction: null, error_status_from_upstream: null };
 
+// signal: tín hiệu hủy của request client (dùng cho phân loại 499 ở nhánh không phải SSE).
+// Luôn trả về đúng `response` nhận vào.
 export function finalizeGatewayRequest(monitoring, response, { signal = null } = {}) {
-  let isStream = null;   // chưa xác định được thì để null trong dòng tóm tắt
   try {
     if (!response || typeof response.status !== "number") {
-      // Không có response hợp lệ: vẫn ghi đúng 1 dòng, không đoán mã đã gửi
       emitSummary(monitoring, { httpStatus: null, stream: null, termination: UNKNOWN_END });
       return response;
     }
     const contentType = response.headers?.get?.("content-type") || "";
-    isStream = Boolean(contentType.includes("text/event-stream") && response.body && typeof response.body.getReader === "function");
-    if (!isStream) {
-      emitSummary(monitoring, { httpStatus: response.status, stream: false, clientAborted: signal?.aborted === true });
-      return response;
+    const isStream = contentType.includes("text/event-stream");
+    if (isStream && response.status >= 200 && response.status < 400) {
+      emitSummary(monitoring, { httpStatus: response.status, stream: true, termination: HEADERS_ONLY });
+    } else {
+      emitSummary(monitoring, { httpStatus: response.status, stream: isStream, clientAborted: signal?.aborted === true });
     }
-    // Lấy reader lúc đọc lần đầu (không lấy ngay): nếu dựng Response mới bên dưới bị lỗi,
-    // nhánh catch trả lại response gốc với body chưa bị khóa.
-    let reader = null;
-    const getReader = () => (reader ??= response.body.getReader());
-    const decoder = new TextDecoder();
-    const observer = createSseTerminalObserver();
-    let done = false;
-    // Client bỏ đi: nếu stream đã có dấu hiệu kết thúc hợp lệ (và không có lỗi) thì coi là đã xong.
-    const clientEnd = () => (observer.state.terminal && !observer.state.error ? TERMINATION[observer.state.terminal] : TERMINATION.cancelled);
-    // termination là hàm: phân loại + ghi tóm tắt chạy trong try, lỗi truy vết không bao giờ làm hỏng stream của client
-    // hay chặn việc truyền hủy xuống upstream.
-    const finish = (termination) => {
-      if (done) return;
-      done = true;
-      try {
-        emitSummary(monitoring, { httpStatus: response.status, stream: true, termination: termination() });
-      } catch { /* chỉ để quan sát */ }
-    };
-    const body = new ReadableStream({
-      async pull(controller) {
-        try {
-          const { value, done: end } = await getReader().read();
-          if (end) {
-            try { observer.feed(decoder.decode()); observer.flush(); } catch { /* chỉ để quan sát */ }
-            finish(() => signal?.aborted
-              ? clientEnd()
-              : response.status >= 400
-                ? classifyNonStream(response.status, monitoring?.trace?.attempts || [], signal?.aborted === true)
-                : classifyStreamEnd(observer));
-            controller.close();
-            return;
-          }
-          if (value && !observer.state.error) {
-            try { observer.feed(decoder.decode(value, { stream: true })); } catch { /* chỉ để quan sát */ }
-          }
-          controller.enqueue(value);
-        } catch (error) {
-          // Chỉ tín hiệu hủy của client mới là client bỏ đi; AbortError đơn thuần có thể là timeout phía upstream.
-          finish(() => (signal?.aborted ? clientEnd() : TERMINATION.readError));
-          controller.error(error);
-        }
-      },
-      cancel(reason) {
-        finish(clientEnd);
-        return (reader ? reader.cancel(reason) : response.body.cancel(reason)).catch(() => {});
-      },
-    // highWaterMark 0: chỉ đọc stream gốc khi phía client đọc (không đọc trước 1 chunk, không khóa body sớm)
-    }, { highWaterMark: 0 });
-    return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
-  } catch {
-    // Không bọc được response: trả nguyên response gốc, vẫn ghi đúng 1 dòng tóm tắt
-    emitSummary(monitoring, {
-      httpStatus: typeof response?.status === "number" ? response.status : null, stream: isStream,
-      termination: UNKNOWN_END,
-    });
-    return response;
-  }
+  } catch { /* chỉ để quan sát */ }
+  return response;
 }
